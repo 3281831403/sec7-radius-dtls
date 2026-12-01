@@ -35,7 +35,7 @@ def encode_attributes(attrs):
         raw = bytes(value)
         if not 1 <= len(raw) <= MAX_ATTR_VALUE:
             raise ValueError(_ERROR)
-        out += bytes([number, len(raw)]) + raw
+        out += bytes([number, len(raw) + 2]) + raw
     return out
 
 
@@ -49,9 +49,9 @@ def parse_attributes(raw):
             raise ValueError(_ERROR)
         atype = data[position]
         length = data[position + 1]
-        if length < 2:
+        if length < 3:
             raise ValueError(_ERROR)
-        if position + length > len(data) + 1:
+        if position + length > len(data):
             raise ValueError(_ERROR)
         attrs.append((atype, data[position + 2 : position + length]))
         position += length
@@ -68,7 +68,8 @@ def _zero_message_authenticator(packet):
         if length < 2 or position + length > len(data):
             break
         if atype == MA_ATTR:
-            for index in range(position + 2, min(position + length, position + 10)):
+            end = min(position + 18, position + length, len(data))
+            for index in range(position + 2, end):
                 data[index] = 0
         position += length
     return bytes(data)
@@ -138,7 +139,7 @@ def verify_request(secret, packet, session_id, seen=None):
         return result
     result["stage"] = "session"
     sessions = [value for atype, value in attrs if atype == SESSION_ATTR]
-    if len(sessions) != 1:
+    if len(sessions) != 1 or sessions[0] != bytes(session_id):
         result["reason"] = "session"
         return result
     result["stage"] = "message_authenticator"
@@ -151,6 +152,9 @@ def verify_request(secret, packet, session_id, seen=None):
         return result
     result["stage"] = "replay"
     key = (data[1], hashlib.sha256(data).digest())
+    if key in cache:
+        result["reason"] = "replay"
+        return result
     cache.add(key)
     result["ok"] = True
     result["stage"] = "accept"
@@ -163,6 +167,8 @@ def build_response(secret, request, code, attrs=()):
     """Frame and sign a reply whose authenticator mixes in the request."""
     number = int(code)
     data = bytes(request)
+    if number not in RESPONSE_CODES:
+        raise ValueError(_ERROR)
     if len(data) < HEADER_LEN:
         raise ValueError(_ERROR)
     identifier = data[1]
@@ -179,7 +185,7 @@ def build_response(secret, request, code, attrs=()):
     packet = (
         bytes([number, identifier]) + length.to_bytes(2, "big") + authenticator + body
     )
-    digest = hmac.new(bytes(secret), body, hashlib.md5).digest()
+    digest = message_authenticator(secret, packet)
     return packet[: len(packet) - MA_LEN] + digest
 
 
@@ -191,17 +197,17 @@ def verify_response(secret, request, packet):
         return {"ok": False, "reason": "malformed"}
     if data[1] != original[1]:
         return {"ok": False, "reason": "identifier"}
-    if data[0] == 0:
+    if data[0] not in RESPONSE_CODES:
         return {"ok": False, "reason": "code"}
     length = int.from_bytes(data[2:4], "big")
     if length != len(data):
         return {"ok": False, "reason": "malformed"}
+    cleared = _zero_message_authenticator(data)
     expected = hashlib.md5(
-        _zero_message_authenticator(data)[0:4]
-        + original[4:20]
-        + _zero_message_authenticator(data)[20:]
-        + bytes(secret)
+        cleared[0:4] + original[4:20] + cleared[20:] + bytes(secret)
     ).digest()
+    if not hmac.compare_digest(expected, data[4:20]):
+        return {"ok": False, "reason": "authenticator"}
     try:
         attrs = parse_attributes(data[HEADER_LEN:])
     except ValueError:
